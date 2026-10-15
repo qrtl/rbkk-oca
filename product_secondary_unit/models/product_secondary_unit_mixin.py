@@ -1,7 +1,7 @@
 # Copyright 2021 Tecnativa - Sergio Teruel
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 from odoo import api, fields, models
-from odoo.tools.float_utils import float_round
+from odoo.tools.float_utils import float_compare, float_round
 
 
 class ProductSecondaryUnitMixin(models.AbstractModel):
@@ -23,6 +23,12 @@ class ProductSecondaryUnitMixin(models.AbstractModel):
     To compute secondary units when user changes the uom field on target model,
     you must add an onchange method on uom field and call to
     ``self._onchange_helper_product_uom_for_secondary()``
+
+    The reverse direction (recomputing ``qty_field`` when the user picks
+    ``secondary_uom_id`` in an onchange session, e.g. on a form with no sale
+    order behind it) is handled automatically by this mixin's own
+    ``_onchange_secondary_uom_id_for_qty()`` below - no per-model onchange
+    needed for that one.
 
     You can see an example in ``purchase_order_secondary_unit`` on purchase-workflow
     repository.
@@ -98,14 +104,26 @@ class ProductSecondaryUnitMixin(models.AbstractModel):
 
     @api.depends(lambda x: x._get_secondary_uom_qty_depends())
     def _compute_secondary_uom_qty(self):
+        converted_lines = self.browse()
         for line in self:
             if not line.secondary_uom_id:
                 line.secondary_uom_qty = 0.0
                 continue
-            elif line.secondary_uom_id.dependency_type == "independent":
+            elif line.secondary_uom_id.dependency_type in (
+                "independent",
+                "secondary_priority",
+            ):
                 continue
             qty_line = line._get_quantity_from_line()
             line.secondary_uom_qty = line._convert_qty_to_secondary_uom(qty_line)
+            converted_lines |= line
+        # Only suppress the reverse computation after converting the primary
+        # quantity. Other lines may still need it, e.g. after changing packaging.
+        if converted_lines:
+            self.env.remove_to_compute(
+                field=self._fields[self._secondary_unit_fields["qty_field"]],
+                records=converted_lines,
+            )
 
     def _get_default_value_for_qty_field(self):
         return self.default_get([self._secondary_unit_fields["qty_field"]]).get(
@@ -128,6 +146,12 @@ class ProductSecondaryUnitMixin(models.AbstractModel):
                         default_qty_field_value
                     )
                 continue
+            # "dependent" and "secondary_priority" both compute the target
+            # field from the secondary qty here - they only differ in
+            # _compute_secondary_uom_qty()/_onchange_helper_product_uom_for_
+            # secondary() above, which "secondary_priority" skips like
+            # "independent" so the secondary unit is never itself derived
+            # back from the target field.
             # To avoid recompute secondary_uom_qty field when
             # secondary_uom_id changes.
             rec.env.remove_to_compute(
@@ -146,10 +170,68 @@ class ProductSecondaryUnitMixin(models.AbstractModel):
         if not self.secondary_uom_id:
             self.secondary_uom_qty = 0.0
             return
-        elif self.secondary_uom_id.dependency_type == "independent":
+        elif self.secondary_uom_id.dependency_type in (
+            "independent",
+            "secondary_priority",
+        ):
             return
         qty_line = self._get_quantity_from_line()
         self.secondary_uom_qty = self._convert_qty_to_secondary_uom(qty_line)
+
+    @api.onchange("secondary_uom_id")
+    def _onchange_secondary_uom_id_for_qty(self):
+        # When the secondary unit is picked *after* the secondary quantity
+        # (the natural tab order on a manually-built record with no other
+        # onchange behind it), the @api.depends-driven recompute of the
+        # target qty field is silently skipped: the client's onchange
+        # payload still carries the stale qty_field value it got back from
+        # the first call (made while secondary_uom_id was still empty), and
+        # being readonly=False the compute engine treats that as a
+        # user-provided value and protects it from being overwritten. An
+        # explicit onchange assignment isn't subject to that protection.
+        # Changing the unit queues a recompute of the quantity from the secondary
+        # qty, which would zero the quantity while the secondary qty is still 0.
+        qty_field = self._secondary_unit_fields["qty_field"]
+        for fname in (qty_field, "secondary_uom_qty"):
+            self.env.remove_to_compute(self._fields[fname], self)
+        if self[qty_field] and not self.secondary_uom_qty:
+            self._compute_secondary_uom_qty()
+        else:
+            self._compute_helper_target_field_qty()
+
+    def _is_secondary_qty_derived(self, vals):
+        # The form sends the secondary qty it derived, not the unchanged quantity.
+        self.ensure_one()
+        if "secondary_uom_qty" not in vals:
+            return True
+        # The quantity is still in the previous product's unit of measure.
+        if {"product_id", self._secondary_unit_fields["uom_field"]} & vals.keys():
+            return False
+        unit = self.env["product.secondary.unit"].browse(vals["secondary_uom_id"])
+        qty_field = self._secondary_unit_fields["qty_field"]
+        # Only dependent units have their secondary qty derived.
+        return unit.dependency_type == "dependent" and not float_compare(
+            unit._get_secondary_qty(
+                self[qty_field], self._get_uom_line(), self._product_uom_field
+            ),
+            vals["secondary_uom_qty"],
+            precision_rounding=unit.uom_id.rounding,
+        )
+
+    def write(self, vals):
+        qty_field = self._secondary_unit_fields.get("qty_field")
+        if not qty_field or "secondary_uom_id" not in vals or qty_field in vals:
+            return super().write(vals)
+        to_keep = self.filtered(
+            lambda r: r[qty_field]
+            and not r.secondary_uom_qty
+            and r._is_secondary_qty_derived(vals)
+        )
+        with self.env.protecting([self._fields[qty_field]], to_keep):
+            res = super().write(vals)
+        if "secondary_uom_qty" not in vals:
+            self.env.add_to_compute(self._fields["secondary_uom_qty"], to_keep)
+        return res
 
     @api.model
     def default_get(self, fields_list):
